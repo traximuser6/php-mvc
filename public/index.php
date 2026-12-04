@@ -1,37 +1,38 @@
 <?php
 
-// go one step up and there is composer.json file
-require_once __DIR__ . '/../vendor/autoload.php';
+declare(strict_types=1);
 
-use app\core\Application;
+/**
+ * WHY: Single front controller. Every request enters here. Bootstrap
+ * autoloading, build the Application, load routes, run migrations on first
+ * boot (dev), dispatch, and send the response. No output elsewhere.
+ */
 
+$rootPath = dirname(__DIR__);
 
-$app = new Application(dirname(__DIR__));
+// Composer autoload, with fallback to built-in PSR-4 autoloader.
+if (is_file($rootPath . '/vendor/autoload.php')) {
+    require $rootPath . '/vendor/autoload.php';
+} else {
+    require $rootPath . '/core/autoload.php';
+}
 
-/*
-|--------------------------------------------------------------------------
-| todo: routes
-|--------------------------------------------------------------------------
-*/
+use Core\Application;
 
-$app->router->get('/', 'home');
+// .env must be loadable before config files read it.
+if (is_file($rootPath . '/.env')) {
+    \Core\Support\Env::load($rootPath . '/.env');
+}
 
-// this is where we are passing the callback
-$app->router->get('/users', function () {
-    return 'users';
-});
+$app = new Application($rootPath);
 
-$app->router->get('/contact', 'contact');
+// Load route definitions.
+$app->loadRoutes($rootPath . '/routes/web.php');
 
-/*
-|--------------------------------------------------------------------------
-| todo: run
-|--------------------------------------------------------------------------
-*/
+// Run pending migrations automatically on first boot (development only).
+$isDev = (string) (\Core\Support\Config::get('app.env', 'development')) !== 'production';
+if ($isDev) {
+    $app->runMigrations();
+}
 
 $app->run();
-
-
-
-
-

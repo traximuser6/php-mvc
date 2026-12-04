@@ -5,182 +5,128 @@ declare(strict_types=1);
 namespace Core;
 
 /**
- * Simple immutable Response object.
- * Handles status codes, headers, and body content.
+ * WHY: Single place to build/send HTTP responses. No output happens anywhere
+ * else in the app. Supports HTML, JSON, redirects, and file downloads.
  */
-readonly class Response implements \Psr\Http\Message\ResponseInterface
+class Response
 {
-    public const STATUS_OK = 200;
-    public const STATUS_CREATED = 201;
-    public const STATUS_NO_CONTENT = 204;
-    public const STATUS_BAD_REQUEST = 400;
-    public const STATUS_UNAUTHORIZED = 401;
-    public const STATUS_FORBIDDEN = 403;
-    public const STATUS_NOT_FOUND = 404;
-    public const STATUS_METHOD_NOT_ALLOWED = 405;
-    public const STATUS_NOT_ACCEPTABLE = 406;
-    public const STATUS_PRECONDITION_FAILED = 412;
-    public const STATUS_UNPROCESSABLE_ENTITY = 422;
-    public const STATUS_TOO_MANY_REQUESTS = 429;
-    public const STATUS_INTERNAL_SERVER_ERROR = 500;
+    public const OK = 200;
+    public const CREATED = 201;
+    public const NO_CONTENT = 204;
+    public const BAD_REQUEST = 400;
+    public const UNAUTHORIZED = 401;
+    public const FORBIDDEN = 403;
+    public const NOT_FOUND = 404;
+    public const METHOD_NOT_ALLOWED = 405;
+    public const UNPROCESSABLE_ENTITY = 422;
+    public const TOO_MANY_REQUESTS = 429;
+    public const INTERNAL_SERVER_ERROR = 500;
 
-    /**
-     * Create a new response with the given status code, headers and body.
-     */
+    /** @param array<string, string> $headers */
     public function __construct(
-        protected int $status,
-        protected array $headers,
-        protected string|null $body = null,
+        public string $body = '',
+        public int $status = self::OK,
+        public array $headers = [],
     ) {}
 
-    /**
-     * Create a JSON response - utility convenience method.
-     */
-    public static function json(mixed $data, int $status = self::STATUS_OK, array $extraHeaders = []): self
+    /** @param array<string, mixed> $data */
+    public static function json(mixed $data, int $status = self::OK, array $headers = []): self
     {
-        $contentType = 'application/json; charset=UTF-8';
-        $body = json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
-
-        return new self(
-            status: $status,
-            headers: [
-                'Content-Type' => $contentType,
-                'Content-Length' => (string) strlen($body),
-            ] + $extraHeaders,
-            body: $body,
-        );
-    }
-
-    /**
-     * Create a file download response.
-     */
-    public static function file(string $path, array $headers = [], int $status = self::STATUS_OK): self
-    {
-        if (! is_file($path)) {
-            throw new \RuntimeException("File does not exist: {$path}");
+        $encoded = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($encoded === false) {
+            $encoded = json_encode(['error' => 'Unable to encode JSON.']);
         }
 
-        $mimeType = mime_content_type($path);
-        $filename = basename($path);
-
         return new self(
+            body: (string) $encoded,
             status: $status,
+            headers: ['Content-Type' => 'application/json; charset=UTF-8'] + $headers,
+        );
+    }
+
+    public static function html(string $body, int $status = self::OK, array $headers = []): self
+    {
+        return new self(
+            body: $body,
+            status: $status,
+            headers: ['Content-Type' => 'text/html; charset=UTF-8'] + $headers,
+        );
+    }
+
+    public static function redirect(string $url, int $status = 302): self
+    {
+        return new self(body: '', status: $status, headers: ['Location' => $url]);
+    }
+
+    public static function noContent(): self
+    {
+        return new self(body: '', status: self::NO_CONTENT, headers: []);
+    }
+
+    public static function file(string $path, ?string $name = null, array $headers = []): self
+    {
+        if (! is_file($path)) {
+            throw new \RuntimeException("File not found: {$path}");
+        }
+        $name = $name ?? basename($path);
+        $mime = mime_content_type($path) ?: 'application/octet-stream';
+        $content = file_get_contents($path);
+        return new self(
+            body: $content === false ? '' : $content,
+            status: self::OK,
             headers: [
-                'Content-Type' => $mimeType,
+                'Content-Type' => $mime,
                 'Content-Length' => (string) filesize($path),
-                'Content-Disposition' => "attachment; filename=\"{$filename}\"",
-                'Cache-Control' => 'no-cache', // Force download
-            ] + ($headers ?? []),
-            body: file_get_contents($path) ?: '',
+                'Content-Disposition' => 'attachment; filename="' . $name . '"',
+            ] + $headers,
         );
     }
 
-    /**
-     * Create a redirect response.
-     */
-    public static function redirect(string $url, int $status = self::STATUS_FOUND): self
+    public function setStatus(int $status): self
     {
-        return new self(
-            status: $status,
-            headers: ['Location' => $url],
-            body: '',
-        );
+        $this->status = $status;
+        return $this;
     }
 
-    /**
-     * Create an empty response.
-     */
-    public static function emptyResponse(int $status = self::STATUS_NO_CONTENT): self
+    public function setHeader(string $name, string $value): self
     {
-        return new self(
-            status: $status,
-            headers: [],
-            body: '',
-        );
+        $this->headers[$name] = $value;
+        return $this;
     }
 
-    /**
-     * Get the HTTP status code.
-     */
-    public function getStatusCode(): int
+    public function getStatus(): int
     {
         return $this->status;
     }
 
-    /**
-     * Set the response status code - returns self for chaining (though we're readonly).
-     * This is provided for compatibility but won't persist changes.
-     */
-    public function withStatus(int $code = 200, string|null $reasonPhrase = ''): self
+    public function getBody(): string
     {
-        return new self(
-            status: $code,
-            headers: $this->headers,
-            body: $this->body ?? null,
-        );
+        return $this->body;
     }
 
-    /**
-     * Get all headers.
-     */
+    /** @return array<string, string> */
     public function getHeaders(): array
     {
         return $this->headers;
     }
 
     /**
-     * Get a specific header value.
-     */
-    public function getHeader(string $name): array
-    {
-        return $this->headers[$name] ?? [];
-    }
-
-    /**
-     * Check if a header exists.
-     */
-    public function hasHeader(string $name): bool
-    {
-        return isset($this->headers[$name]);
-    }
-
-    /**
-     * Get the value of a specific header.
-     */
-    public function getHeaderLine(string $name): string
-    {
-        return (string) ($this->headers[$name] ?? '');
-    }
-
-    /**
-     * Return response body as string.
-     */
-    public function __toString(): string
-    {
-        return $this->body ?? '';
-    }
-
-    /**
-     * Send the response - headers and body output.
+     * Send status line, headers, and body. Only place output occurs.
      */
     public function send(): void
     {
-        // Headers sent check is handled by PHP internally
-        if (headers_sent()) {
-            // Headers already sent, just output body
+        if (headers_sent($file, $line)) {
+            // Cannot send headers; still emit body.
             echo $this->body;
             return;
         }
 
-        // Set status code
         http_response_code($this->status);
 
-        // Send headers
         foreach ($this->headers as $name => $value) {
-            header(sprintf('%s: %s', $name, $value));
+            header($name . ': ' . $value, true);
         }
 
-        // Output body
-        echo $this->body ?? '';
+        echo $this->body;
     }
 }

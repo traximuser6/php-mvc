@@ -5,248 +5,356 @@ declare(strict_types=1);
 namespace Core;
 
 use Core\Exceptions\HttpException;
-use InvalidArgumentException;
+use ReflectionClass;
+use ReflectionMethod;
+use ReflectionNamedType;
 
 /**
- * Request routing - maps URL paths to handlers (closures or controller methods).
- * Supports method matching, named routes, and dynamic segments like {id}.
+ * WHY: Maps HTTP method + URI to a handler (closure or Controller@method),
+ * supports dynamic {param} segments, named routes, route groups, and
+ * middleware. Dispatch autowires controller constructors and method params.
  */
 class Router
 {
-    /**
-     * Registered routes grouped by HTTP method.
-     * Format: [method] => [path => [action, name]]
-     */
-    protected array $routes = [];
+    /** @var array<int, array<string, mixed>> */
+    private array $routes = [];
 
-    /**
-     * Named route definitions for URL generation.
-     */
-    protected array $namedRoutes = [];
+    /** @var array<string, string> */
+    private array $named = [];
 
-    public function __construct(protected Request $request) {}
+    /** @var array<int, string> */
+    private array $groupPrefix = [];
 
-    /**
-     * Register a GET route.
-     */
-    public function get(string $path, mixed $action, ?string $name = null): self
+    /** @var array<int, array<int, callable|class-string>> */
+    private array $groupMiddleware = [];
+
+    public function __construct(private ?Container $container = null) {}
+
+    public function setContainer(Container $container): void
     {
-        return $this->addRoute('GET', $path, $action, $name);
+        $this->container = $container;
     }
 
-    /**
-     * Register a POST route.
-     */
-    public function post(string $path, mixed $action, ?string $name = null): self
+    // ---- Registration -------------------------------------------------
+
+    public function get(string $uri, mixed $action, ?string $name = null): self
     {
-        return $this->addRoute('POST', $path, $action, $name);
+        return $this->add('GET', $uri, $action, $name);
     }
 
-    /**
-     * Register a PUT route.
-     */
-    public function put(string $path, mixed $action, ?string $name = null): self
+    public function post(string $uri, mixed $action, ?string $name = null): self
     {
-        return $this->addRoute('PUT', $path, $action, $name);
+        return $this->add('POST', $uri, $action, $name);
     }
 
-    /**
-     * Register a PATCH route.
-     */
-    public function patch(string $path, mixed $action, ?string $name = null): self
+    public function put(string $uri, mixed $action, ?string $name = null): self
     {
-        return $this->addRoute('PATCH', $path, $action, $name);
+        return $this->add('PUT', $uri, $action, $name);
     }
 
-    /**
-     * Register a DELETE route.
-     */
-    public function delete(string $path, mixed $action, ?string $name = null): self
+    public function patch(string $uri, mixed $action, ?string $name = null): self
     {
-        return $this->addRoute('DELETE', $path, $action, $name);
+        return $this->add('PATCH', $uri, $action, $name);
     }
 
-    /**
-     * Register any HTTP method route (flexible).
-     */
-    public function any(string $path, mixed $action, ?string $name = null): self
+    public function delete(string $uri, mixed $action, ?string $name = null): self
     {
-        return $this->addRoute('*', $path, $action, $name);
+        return $this->add('DELETE', $uri, $action, $name);
     }
 
-    /**
-     * Add a route with the given method, path and action.
-     */
-    protected function addRoute(string $method, string $path, mixed $action, ?string $name = null): self
+    public function match(array $methods, string $uri, mixed $action, ?string $name = null): self
     {
-        // Convert dynamic segments like {id} to regex patterns
-        $pattern = preg_replace_callback('/\{(\w+)\}/', fn (array $matches) => '(?P<' . $matches[1] . '>[^/]*)', $path);
+        foreach ($methods as $method) {
+            $this->add(strtoupper($method), $uri, $action, $name);
+        }
+        return $this;
+    }
 
-        // Add wildcard catch-all at the end for unmatched routes (404 handler)
-        if ($method === '*') {
-            $wildcardPath = '/*';
-            $pattern = preg_replace('/^\//', '', $pattern);
-            if (! isset($this->routes['*'][$wildcardPath])) {
-                $this->addRoute('GET', '/*', new HttpException(404, 'Not Found'), null, '404');
-                $this->addRoute('POST', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-post');
-                $this->addRoute('PUT', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-put');
-                $this->addRoute('PATCH', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-patch');
-                $this->addRoute('DELETE', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-delete');
-            }
+    public function any(string $uri, mixed $action, ?string $name = null): self
+    {
+        return $this->match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], $uri, $action, $name);
+    }
 
-            // Only add wildcard route if path is not already caught (not a simple *)
-            if (! str_ends_with($path, '*')) {
-                $routeKey = $method === '*' ? '/' : $pattern;
-                if (! isset($this->routes[$method][$routeKey])) {
-                    $this->routes[$method][$path] = [
-                        'action' => $action,
-                        'name' => $name,
-                    ];
-                    if ($name !== null) {
-                        $this->namedRoutes[$name] = $path;
-                    }
-                }
-            }
+    private function add(string $method, string $uri, mixed $action, ?string $name): self
+    {
+        $prefix = implode('', $this->groupPrefix);
+        $fullUri = $prefix . '/' . ltrim($uri, '/');
+        $fullUri = $fullUri === '' ? '/' : $fullUri;
 
-            return $this;
+        $middleware = [];
+        foreach ($this->groupMiddleware as $group) {
+            $middleware = array_merge($middleware, $group);
         }
 
-        // Store route with pattern replacement
-        if (! isset($this->routes[$method][$pattern])) {
-            $this->routes[$method][$pattern] = [
-                'action' => $action,
-                'name' => $name,
-            ];
-            if ($name !== null) {
-                $this->namedRoutes[$name] = str_replace('\\', '/', preg_replace('/\{(\w+)\}/', '{$1}', $path));
-            }
+        $this->routes[] = [
+            'method' => $method,
+            'uri' => $fullUri,
+            'action' => $action,
+            'name' => $name,
+            'middleware' => $middleware,
+        ];
+
+        if ($name !== null) {
+            $this->named[$name] = $fullUri;
         }
 
         return $this;
     }
 
     /**
-     * Resolve the incoming request to a matching route.
+     * @param array<string, mixed> $attributes prefix + middleware
+     * @param callable $callback fn(Router $router): void
      */
-    public function resolve(): Response
+    public function group(array $attributes, callable $callback): void
     {
-        $method = strtoupper($this->request->getMethod());
-        $uri = $this->request->getUriPath();
+        $this->groupPrefix[] = rtrim((string) ($attributes['prefix'] ?? ''), '/');
+        $this->groupMiddleware[] = $attributes['middleware'] ?? [];
 
-        // Build query string for passthrough if present
-        $queryString = '';
-        if (str_contains($this->request->getContentAsString(), '?')) {
-            [$uri, $queryString] = explode('?', $this->request->getContentAsString(), 2);
+        $callback($this);
+
+        array_pop($this->groupPrefix);
+        array_pop($this->groupMiddleware);
+    }
+
+    // ---- URL generation ----------------------------------------------
+
+    public function route(string $name, array $params = []): string
+    {
+        if (! isset($this->named[$name])) {
+            throw new \RuntimeException("Route [{$name}] not defined.");
         }
 
-        // Try to find a matching route
-        foreach ($this->routes[$method] ?? [] as $pattern => $route) {
-            if (preg_match($pattern, $uri, $matches)) {
-                // Extract named parameters
-                $params = array_filter($matches, fn ($v) => is_string($v) && ! empty($v), ARRAY_FILTER_USE_VALUE);
+        $uri = $this->named[$name];
+        foreach ($params as $key => $value) {
+            $uri = str_replace('{' . $key . '}', rawurlencode((string) $value), $uri);
+        }
+        // remove any leftover optional segments
+        $uri = preg_replace('/\{[^}]+\}/', '', $uri) ?? $uri;
+        return $uri === '' ? '/' : $uri;
+    }
 
-                // Execute action
-                return $this->dispatch($route['action'], $params, $queryString);
+    /** @return array<string, string> */
+    public function namedRoutes(): array
+    {
+        return $this->named;
+    }
+
+    // ---- Dispatch -----------------------------------------------------
+
+    public function dispatch(Request $request): Response
+    {
+        $match = $this->matchRequest($request);
+
+        if ($match === null) {
+            // 405 vs 404: if URI matches but method doesn't, signal 405.
+            if ($this->uriMatchesAnyMethod($request->getUri())) {
+                throw new HttpException(405, 'Method Not Allowed');
+            }
+            throw HttpException::notFound('No route matches ' . $request->getMethod() . ' ' . $request->getUri());
+        }
+
+        $handler = $this->wrapHandler($match['action']);
+
+        $pipeline = new \Core\Http\Pipeline();
+        foreach ($match['middleware'] as $mw) {
+            $pipeline->pipe($this->resolveMiddleware($mw));
+        }
+
+        return $pipeline->then(
+            $request->setAttribute('route', $match),
+            fn (Request $req): Response => $handler($req, $match['params'])
+        );
+    }
+
+    /** @return array<string, mixed>|null */
+    private function matchRequest(Request $request): ?array
+    {
+        $method = $request->getMethod();
+        $uri = $request->getUri();
+        $uri = $uri === '' ? '/' : $uri;
+
+        // HEAD falls back to GET handlers.
+        $methods = $method === 'HEAD' ? ['HEAD', 'GET'] : [$method];
+
+        foreach ($this->routes as $route) {
+            if (! in_array($route['method'], $methods, true)) {
+                continue;
+            }
+
+            $params = $this->matchUri($route['uri'], $uri);
+            if ($params !== null) {
+                return [
+                    'action' => $route['action'],
+                    'params' => $params,
+                    'middleware' => $route['middleware'],
+                    'name' => $route['name'],
+                    'uri' => $route['uri'],
+                    'method' => $route['method'],
+                ];
             }
         }
 
-        // Try wildcard route (404 handler)
-        foreach ($this->routes['*'] ?? [] as $path => $route) {
-            if (preg_match('/^\/*$/', $uri)) {
-                return $this->dispatch($route['action'], [], $queryString);
+        return null;
+    }
+
+    private function uriMatchesAnyMethod(string $uri): bool
+    {
+        $uri = $uri === '' ? '/' : $uri;
+        foreach ($this->routes as $route) {
+            if ($this->matchUri($route['uri'], $uri) !== null) {
+                return true;
             }
         }
+        return false;
+    }
 
-        // No route matched - throw 404 exception
-        throw new HttpException(404, 'Not Found');
+    /** @return array<string, string>|null */
+    private function matchUri(string $pattern, string $uri): ?array
+    {
+        // Convert /users/{id} -> regex with named groups.
+        $regex = preg_replace_callback(
+            '/\{([A-Za-z_][A-Za-z0-9_]*)(\?)?\}/',
+            static fn (array $m): string => '(?P<' . $m[1] . '>[^/]+)',
+            $pattern
+        );
+        $regex = '#^' . $regex . '$#';
+
+        if (preg_match($regex, $uri, $matches) !== 1) {
+            return null;
+        }
+
+        $params = [];
+        foreach ($matches as $key => $value) {
+            if (is_string($key)) {
+                $params[$key] = rawurldecode($value);
+            }
+        }
+        return $params;
     }
 
     /**
-     * Dispatch the action handler with params.
+     * @param callable|array|string $action
+     * @return callable(Request, array): Response
      */
-    protected function dispatch(mixed $action, array $params, string $queryString = ''): Response
+    private function wrapHandler(mixed $action): callable
     {
-        if ($action instanceof HttpException) {
-            return Response::json(['message' => $action->getMessage()], (int) $action->getCode());
-        }
-
-        // Handle closure actions
-        if ($action instanceof \Closure || is_callable($action)) {
-            return ($action)();
-        }
-
-        // Handle array: [Class::class, 'method'] or [ControllerName, method]
-        if (is_array($action) && count($action) === 2) {
-            [$class, $method] = $action;
-
-            // Try string as controller name first (for simplicity)
-            if (str_contains($class, '::')) {
-                [$class, $method] = explode('::', $class, 2);
+        return function (Request $request, array $params) use ($action): Response {
+            // Closure / invokable.
+            if ($action instanceof \Closure) {
+                return $this->normalizeResult(($action)($request, $params), $request);
+            }
+            if (is_callable($action) && ! is_string($action) && ! is_array($action)) {
+                return $this->normalizeResult(($action)($request, $params), $request);
             }
 
-            if (! class_exists($class)) {
-                // Try to find the class by assuming it's in App\Controllers
-                $fullClass = 'App\\Controllers\\' . ucfirst(str_replace('/', '\\', trim($class, '/')));
-                if (! class_exists($fullClass)) {
-                    throw new HttpException(500, "Controller [$class] not found");
+            // 'Controller@method' string.
+            if (is_string($action)) {
+                if (str_contains($action, '@')) {
+                    [$class, $method] = explode('@', $action, 2);
+                } else {
+                    $class = $action;
+                    $method = '__invoke';
                 }
+                return $this->invokeController($class, $method, $request, $params);
             }
 
-            /** @var callable $controller */
-            $controller = [new $class(), $method];
-
-            return ($controller)($params);
-        }
-
-        // Try to resolve as controller method via reflection (for #[Route] attribute support)
-        if (is_string($action)) {
-            [$controllerClass, $methodName] = explode('@', $action, 2) ?: [$action, 'index'];
-
-            if (str_contains($controllerClass, '::')) {
-                [$controllerClass, $methodName] = explode('::', $controllerClass, 2);
-            }
-
-            // Try to load controller from App\Controllers namespace
-            if (! class_exists($controllerClass)) {
-                $fullClass = 'App\\Controllers\\' . ucfirst(str_replace('/', '\\', trim($controllerClass, '/')));
-                if (class_exists($fullClass)) {
-                    $controllerClass = $fullClass;
+            // [Controller::class, 'method'] array.
+            if (is_array($action) && count($action) === 2) {
+                [$class, $method] = $action;
+                if (is_object($class)) {
+                    $instance = $class;
+                    return $this->callMethod($instance, (string) $method, $request, $params);
                 }
+                return $this->invokeController((string) $class, (string) $method, $request, $params);
             }
 
-            if (! class_exists($controllerClass)) {
-                throw new HttpException(500, "Controller [$controllerClass] not found");
-            }
-
-            /** @var callable|object $controller */
-            $controller = new $controllerClass();
-
-            if (method_exists($controller, $methodName)) {
-                return $controller->{$methodName}($params);
-            }
-
-            // Default to index method
-            if (method_exists($controller, 'index')) {
-                return $controller->index($params);
-            }
-
-            throw new HttpException(404, "Method [$methodName] not found on controller");
-        }
-
-        throw new InvalidArgumentException("Cannot handle route action: " . gettype($action));
+            throw new \RuntimeException('Invalid route action.');
+        };
     }
 
-    /**
-     * Generate URL for a named route.
-     */
-    public function generateUrl(string $name, array $params = []): string
+    private function invokeController(string $class, string $method, Request $request, array $params): Response
     {
-        $pattern = '/^' . str_replace(
-            ['{', '}', '\\'],
-            ['\\{', '\\}', '\\\\\\{'],
-            $this->namedRoutes[$name] ?? ''
-        ) . '$/';
+        $instance = $this->container?->make($class) ?? new $class();
+        return $this->callMethod($instance, $method, $request, $params);
+    }
 
-        return preg_replace($pattern, $this->namedRoutes[$name], $uri);
+    private function callMethod(object $instance, string $method, Request $request, array $params): Response
+    {
+        if (! method_exists($instance, $method)) {
+            throw HttpException::notFound("Method {$method} not found on controller.");
+        }
+
+        $ref = new ReflectionMethod($instance, $method);
+        $args = [];
+
+        foreach ($ref->getParameters() as $param) {
+            $name = $param->getName();
+            $type = $param->getType();
+
+            // Inject the Request object.
+            if ($type instanceof ReflectionNamedType && ! $type->isBuiltin() && is_a($type->getName(), Request::class, true)) {
+                $args[] = $request;
+                continue;
+            }
+
+            // Inject named route params.
+            if (array_key_exists($name, $params)) {
+                $value = $params[$name];
+                if ($type instanceof ReflectionNamedType && $type->getName() === 'int') {
+                    $value = (int) $value;
+                } elseif ($type instanceof ReflectionNamedType && $type->getName() === 'float') {
+                    $value = (float) $value;
+                }
+                $args[] = $value;
+                continue;
+            }
+
+            // Inject container-resolved class dependencies.
+            if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
+                $args[] = $this->container?->make($type->getName());
+                continue;
+            }
+
+            if ($param->isDefaultValueAvailable()) {
+                $args[] = $param->getDefaultValue();
+                continue;
+            }
+
+            $args[] = null;
+        }
+
+        $result = $ref->invokeArgs($instance, $args);
+        return $this->normalizeResult($result, $request);
+    }
+
+    private function normalizeResult(mixed $result, Request $request): Response
+    {
+        if ($result instanceof Response) {
+            return $result;
+        }
+        if (is_array($result)) {
+            return Response::json($result);
+        }
+        if (is_string($result)) {
+            return Response::html($result);
+        }
+        if ($result === null) {
+            return Response::noContent();
+        }
+        return Response::json(['data' => $result]);
+    }
+
+    private function resolveMiddleware(string|callable $middleware): callable
+    {
+        if (is_string($middleware) && class_exists($middleware)) {
+            $instance = $this->container?->make($middleware);
+            if ($instance !== null && method_exists($instance, 'handle')) {
+                return fn (Request $req, callable $next): Response => $instance->handle($req, $next);
+            }
+            if (is_callable($instance)) {
+                return $instance;
+            }
+        }
+        return $middleware;
     }
 }

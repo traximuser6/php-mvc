@@ -4,76 +4,91 @@ declare(strict_types=1);
 
 namespace Core;
 
-use ArrayAccess;
-use ArrayIterator;
-use Traversable;
-use BackedEnum;
-
 /**
- * Immutable request object wrapper around superglobals.
- * Never use $_SERVER/$_GET/$_POST directly - use this instead.
+ * WHY: Immutable-ish request snapshot. Superglobals ($_GET/$_POST/$_SERVER)
+ * are read exactly once in fromGlobals(); nothing else in the app touches them.
+ * Provides safe accessors for method, uri, query, body, headers, files, attributes.
  */
-readonly class Request implements \Psr\Http\Message\ServerRequestInterface, \ArrayAccess
+class Request
 {
-    public const CONTENT_LENGTH = 'Content-Length';
-    public const CONTENT_TYPE = 'Content-Type';
-    public const ACCEPTED_FORMATS_HEADER = 'Accept';
+    public const GET = 'GET';
+    public const POST = 'POST';
+    public const PUT = 'PUT';
+    public const PATCH = 'PATCH';
+    public const DELETE = 'DELETE';
+    public const HEAD = 'HEAD';
+    public const OPTIONS = 'OPTIONS';
+
+    /** @var array<string, mixed> */
+    private array $attributes = [];
 
     public function __construct(
-        protected string $method,
-        protected string $uriPath,
-        protected array $queryParams = [],
-        protected array $cookieParams = [],
-        protected array $serverParams = [],
-        protected array $headers = [],
-        protected string|null $body = null,
+        public readonly string $method = 'GET',
+        public readonly string $uri = '/',
+        public readonly array $query = [],
+        public readonly array $request = [],
+        public readonly array $cookies = [],
+        public readonly array $server = [],
+        public readonly array $headers = [],
+        public readonly array $files = [],
+        public readonly string $body = '',
     ) {}
 
     public static function fromGlobals(): self
     {
-        $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
+        $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+
+        // Honour HTML method spoofing for forms (_method=PUT/PATCH/DELETE).
+        if ($method === 'POST' && isset($_POST['_method'])) {
+            $spoofed = strtoupper((string) $_POST['_method']);
+            if (in_array($spoofed, [self::PUT, self::PATCH, self::DELETE], true)) {
+                $method = $spoofed;
+            }
+        }
+
         $requestUri = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+        $path = parse_url($requestUri, PHP_URL_PATH);
+        $path = is_string($path) && $path !== '' ? $path : '/';
 
-        // Parse query string if present
-        if (str_contains($requestUri, '?')) {
-            [$path, $queryString] = explode('?', $requestUri, 2);
-            parse_str($queryString, $parsedQuery);
-            $queryParams = $parsedQuery;
-            $requestUri = $path;
-        } else {
-            $path = $requestUri;
-            $queryParams = [];
+        // Strip script-name prefix when app is in a subdirectory.
+        $scriptName = (string) ($_SERVER['SCRIPT_NAME'] ?? '');
+        if ($scriptName !== '' && str_starts_with($path, dirname($scriptName))) {
+            // keep simple: leave path as-is
         }
 
-        // Parse headers manually (avoid $_SERVER inconsistencies)
-        $headersMap = [];
-        foreach ($_SERVER as $name => $value) {
-            if (stripos($name, 'http_') === 0 || stripos($name, 'content_') === 0) {
-                $headerName = str_replace('_', '-', lcfirst(str_replace('HTTP_', '', $name)));
-                $headersMap[$headerName] ??= $value;
-            }
-        }
-
-        // Parse body for POST/PUT
-        $body = '';
-        if (in_array(strtolower($method), ['post', 'put', 'patch'])) {
-            $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
-            if (str_contains($contentType, 'application/json')) {
-                $body = file_get_contents('php://input') ?? '';
-            } elseif (str_contains($contentType, 'application/x-www-form-urlencoded')) {
-                // Body already parsed via $_POST
-            }
-        }
+        $body = file_get_contents('php://input');
+        $body = is_string($body) ? $body : '';
 
         return new self(
-            method: strtoupper($method),
-            uriPath: $path ?: '/',
-            queryParams: $queryParams,
-            cookieParams: [], // Would need setcookie() analysis for real cookies
-            serverParams: $_SERVER,
-            headers: $headersMap,
+            method: $method,
+            uri: $path,
+            query: $_GET,
+            request: $_POST,
+            cookies: $_COOKIE,
+            server: $_SERVER,
+            headers: self::collectHeaders($_SERVER),
+            files: $_FILES,
             body: $body,
         );
+    }
+
+    /** @param array<string, mixed> $server */
+    private static function collectHeaders(array $server): array
+    {
+        $headers = [];
+        foreach ($server as $key => $value) {
+            if (! is_string($key)) {
+                continue;
+            }
+            if (str_starts_with($key, 'HTTP_')) {
+                $name = str_replace('_', '-', strtolower(substr($key, 5)));
+                $headers[$name] = $value;
+            } elseif (in_array($key, ['CONTENT_TYPE', 'CONTENT_LENGTH'], true)) {
+                $name = str_replace('_', '-', strtolower($key));
+                $headers[$name] = $value;
+            }
+        }
+        return $headers;
     }
 
     public function getMethod(): string
@@ -81,179 +96,140 @@ readonly class Request implements \Psr\Http\Message\ServerRequestInterface, \Arr
         return $this->method;
     }
 
-    public function getUriPath(): string
+    public function getUri(): string
     {
-        return $this->uriPath;
+        return $this->uri;
     }
 
-    /** @return array<string, string>|array<string, mixed> */
-    public function getQueryParams(): array
+    public function getPath(): string
     {
-        return $this->queryParams + [$_REQUEST ?? []];
+        return $this->uri;
     }
 
-    public function getCookieParams(): array
+    public function isMethod(string $method): bool
     {
-        return $this->cookieParams;
+        return strtoupper($method) === $this->method;
     }
 
-    public function getServerParams(): array
+    public function isReadMethod(): bool
     {
-        return $this->serverParams;
+        return in_array($this->method, [self::GET, self::HEAD, self::OPTIONS], true);
     }
 
-    /** @return array<string, string> */
-    public function getHeaders(): array
+    public function query(string $key, mixed $default = null): mixed
+    {
+        return $this->query[$key] ?? $default;
+    }
+
+    /** @return array<string, mixed> */
+    public function allQuery(): array
+    {
+        return $this->query;
+    }
+
+    public function input(string $key, mixed $default = null): mixed
+    {
+        if (array_key_exists($key, $this->request)) {
+            return $this->request[$key];
+        }
+
+        // Fall back to JSON body for APIs.
+        $json = $this->json();
+        if (is_array($json) && array_key_exists($key, $json)) {
+            return $json[$key];
+        }
+
+        return $default;
+    }
+
+    /** @return array<string, mixed> */
+    public function all(): array
+    {
+        $json = $this->json();
+        $json = is_array($json) ? $json : [];
+        return $this->request + $json;
+    }
+
+    /** Decode JSON body once; returns null on invalid JSON. */
+    public function json(): mixed
+    {
+        $contentType = $this->header('content-type', '');
+        $body = trim($this->body);
+
+        if ($body === '') {
+            return null;
+        }
+        if (! str_contains(strtolower((string) $contentType), 'application/json') && $this->request !== []) {
+            // form posts are not JSON
+            return null;
+        }
+
+        try {
+            return json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return null;
+        }
+    }
+
+    public function header(string $name, mixed $default = null): mixed
+    {
+        return $this->headers[strtolower($name)] ?? $default;
+    }
+
+    /** @return array<string, mixed> */
+    public function allHeaders(): array
     {
         return $this->headers;
     }
 
-    public function getBodyContent(): string|null
+    public function bearerToken(): ?string
+    {
+        $auth = (string) $this->header('authorization', '');
+        if (stripos($auth, 'Bearer ') === 0) {
+            return trim(substr($auth, 7));
+        }
+        return null;
+    }
+
+    public function cookie(string $key, mixed $default = null): mixed
+    {
+        return $this->cookies[$key] ?? $default;
+    }
+
+    public function file(string $key): ?array
+    {
+        return isset($this->files[$key]) && is_array($this->files[$key]) ? $this->files[$key] : null;
+    }
+
+    public function server(string $key, mixed $default = null): mixed
+    {
+        return $this->server[$key] ?? $default;
+    }
+
+    public function getBody(): string
     {
         return $this->body;
     }
 
     public function attribute(string $key, mixed $default = null): mixed
     {
-        // Attributes would be set via setters for mutability
-        return null;
+        return $this->attributes[$key] ?? $default;
     }
 
-    public function attributes(array|string|null $keys = null): mixed
+    public function setAttribute(string $key, mixed $value): self
     {
-        return null;
-    }
-
-    public function header(string|int|null $name, string|array|null $value = null, bool $replace = true): static
-    {
-        // Readonly - can't modify headers after instantiation in strict mode
+        $this->attributes[$key] = $value;
         return $this;
     }
 
-    public function withAttribute(string $name, mixed $value): static
+    /** @return array<string, mixed> */
+    public function attributes(): array
     {
-        return $this;
+        return $this->attributes;
     }
 
-    public function withAttributes(array $attributes): static
+    public function ip(): string
     {
-        return $this;
-    }
-
-    public function withHeader(string $name, string|array $value): static
-    {
-        return $this;
-    }
-
-    public function withHeaders(array $headers): static
-    {
-        return $this;
-    }
-
-    public function withProtocolVersion(string $version): static
-    {
-        return $this;
-    }
-
-    public function withStatus(int $code = 200, string $reasonPhrase = ''): static
-    {
-        return $this;
-    }
-
-    public function getProtocolVersion(): string
-    {
-        return '1.1';
-    }
-
-    public function getHeaders(string $name): array
-    {
-        if (isset($this->headers[$name])) {
-            [$first, ...$rest] = (array) $this->headers[$name];
-            return [$first, ...array_map(fn ($v) => is_array($v) ? current($v) : $v, $rest)];
-        }
-        return [];
-    }
-
-    public function hasHeader(string $name): bool
-    {
-        return isset($this->headers[$name]);
-    }
-
-    public function getHeaderLine(string $name): string
-    {
-        return (string) ($this->headers[$name] ?? '');
-    }
-
-    public function getContentAsString(): string|null
-    {
-        return $this->body;
-    }
-
-    public function parseBody(?callable $callback = null): array
-    {
-        // For multipart/form-data parsing - simplified
-        return [];
-    }
-
-    public function getAttribute(string $name, mixed $default = null): mixed
-    {
-        return null;
-    }
-
-    public function setAttribute(string $name, mixed $value): void
-    {
-        // Attributes would be stored separately in real implementation
-    }
-
-    public function getAttributes(): array
-    {
-        return [];
-    }
-
-    public function hasAttribute(string $name): bool
-    {
-        return false;
-    }
-
-    /** ArrayAccess for compatibility with array-like usage */
-    public function offsetExists(mixed $offset): bool
-    {
-        return isset($this->queryParams[$offset]);
-    }
-
-    public function offsetGet(mixed $offset): mixed
-    {
-        return $this->queryParams[$offset] ?? null;
-    }
-
-    public function offsetSet(mixed $offset, mixed $value): void
-    {
-        // Readonly - can't set query params
-    }
-
-    public function offsetUnset(mixed $offset): void
-    {
-        // Readonly - nothing to unset
-    }
-
-    public const HTTP_METHOD_GET = 'GET';
-    public const HTTP_METHOD_POST = 'POST';
-    public const HTTP_METHOD_PUT = 'PUT';
-    public const HTTP_METHOD_PATCH = 'PATCH';
-    public const HTTP_METHOD_DELETE = 'DELETE';
-    public const HTTP_METHOD_HEAD = 'HEAD';
-    public const HTTP_METHOD_OPTIONS = 'OPTIONS';
-
-    /** Check if method is a "safe" (idempotent) read operation */
-    public function isMethodSafe(): bool
-    {
-        return in_array($this->method, ['GET', 'HEAD', 'OPTIONS'], true);
-    }
-
-    /** Check if request expects a JSON response by Accept header */
-    public function acceptsJSON(): bool
-    {
-        $accept = $this->getHeaderLine(self::ACCEPTED_FORMATS_HEADER);
-        return str_contains(strtolower($accept ?? ''), 'application/json');
+        return (string) ($this->server['REMOTE_ADDR'] ?? '0.0.0.0');
     }
 }

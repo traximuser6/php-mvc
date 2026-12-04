@@ -1,4 +1,6 @@
 /vendor/
-
-
 .idea
+.env
+storage/logs/*.log
+storage/database.sqlite
+storage/*.sqlite

@@ -6,180 +6,159 @@ namespace Core;
 
 use Closure;
 use ReflectionClass;
-use ReflectionException;
 use ReflectionNamedType;
 use ReflectionParameter;
-use Throwable;
 
 /**
- * PSR-11 compatible Dependency Injection container.
- * Supports bindings, singletons, and reflection-based autowiring.
+ * WHY: Dependency Injection container. Maps ids to factories, supports
+ * bind (transient) vs singleton (shared), instances, and reflection
+ * autowiring so controllers receive their constructor dependencies.
+ * PSR-11 compatible shape (get/has) without requiring external packages.
  */
-final class Container implements \Psr\Container\ContainerInterface
+final class Container
 {
-    /** @var array<string, mixed> Singleton instances cache */
-    private array $singletons = [];
-
-    /** @var array<string, Closure(Container): object> Bindings */
+    /** @var array<string, array{factory: Closure(self): mixed, shared: bool}> */
     private array $bindings = [];
 
-    /** @var array<string, Closure(Container): mixed> Factories (callable resolutions) */
-    private array $factories = [];
+    /** @var array<string, mixed> shared instances cached for singletons */
+    private array $singletons = [];
 
-    public function get(string $id): mixed
-    {
-        return $this->make($id);
-    }
+    /** @var array<string, mixed> explicitly bound concrete instances */
+    private array $instances = [];
 
-    public function make(string $id): mixed
-    {
-        // Check singleton cache first
-        if (isset($this->singletons[$id])) {
-            return $this->singletons[$id];
-        }
-
-        // Check factory bindings
-        if (isset($this->factories[$id])) {
-            return ($this->factories[$id])(clone $this);
-        }
-
-        // Check service class exists
-        if (class_exists($id)) {
-            return $this->build($id);
-        }
-
-        // Not found
-        throw new \InvalidArgumentException("No binding exists for [{$id}].");
-    }
-
-    public function instance(string $id, mixed $instance): void
-    {
-        $this->singletons[$id] = $instance;
-    }
-
-    public function singleton(string $id, Closure $factory): void
-    {
-        // Remove from singleton cache if exists
-        unset($this->singletons[$id]);
-        $this->bindings[$id] = 'singleton:' . $factory->getName() . '#' . $factory->getLine();
-        $this->factories[$id] = $factory;
-    }
-
+    /** Transient binding: new instance each resolve. */
     public function bind(string $id, Closure $factory): void
     {
-        // Remove from singleton cache if exists
-        unset($this->singletons[$id]);
-        $this->bindings[$id] = 'bind:' . $factory->getName() . '#' . $factory->getLine();
-        $this->factories[$id] = $factory;
+        $this->bindings[$id] = ['factory' => $factory, 'shared' => false];
+        unset($this->singletons[$id], $this->instances[$id]);
     }
 
-    public function define(string $id, Closure $factory): void
+    /** Shared binding: cache first result. */
+    public function singleton(string $id, Closure $factory): void
     {
-        if (isset($this->bindings[$id])) {
-            throw new \LogicException("Binding already exists for [{$id}].");
-        }
-        $this->factories[$id] = $factory;
+        $this->bindings[$id] = ['factory' => $factory, 'shared' => true];
+        unset($this->singletons[$id], $this->instances[$id]);
+    }
+
+    /** Bind an already-constructed instance. */
+    public function instance(string $id, mixed $instance): void
+    {
+        $this->instances[$id] = $instance;
+        unset($this->singletons[$id]);
+    }
+
+    public function bound(string $id): bool
+    {
+        return isset($this->bindings[$id]) || isset($this->instances[$id]) || isset($this->singletons[$id]);
     }
 
     public function has(string $id): bool
     {
-        return isset($this->singletons[$id]) || isset($this->bindings[$id]);
+        return $this->bound($id) || class_exists($id) || interface_exists($id);
     }
 
-    /**
-     * Attempt to autowire a service by reflecting its constructor.
-     */
-    private function build(string $class): mixed
+    public function get(string $id): mixed
     {
-        if (!class_exists($class) && !interface_exists($class)) {
-            throw new \InvalidArgumentException("Class/interface [{$class}] does not exist.");
+        return $this->resolve($id);
+    }
+
+    public function make(string $id, array $parameters = []): mixed
+    {
+        return $this->resolve($id, $parameters);
+    }
+
+    public function resolve(string $id, array $parameters = []): mixed
+    {
+        if (isset($this->instances[$id])) {
+            return $this->instances[$id];
         }
 
-        $reflector = new ReflectionClass($class);
+        $binding = $this->bindings[$id] ?? null;
 
-        if ($reflector->isAbstract() || $reflector->isInterface()) {
-            throw new \LogicException("Cannot build an abstract or interface: {$class}.");
+        if ($binding === null) {
+            return $this->build($id, $parameters);
+        }
+
+        // shared singleton already built?
+        if ($binding['shared'] && array_key_exists($id, $this->singletons)) {
+            return $this->singletons[$id];
+        }
+
+        $object = ($binding['factory'])($this);
+
+        if ($binding['shared']) {
+            $this->singletons[$id] = $object;
+        }
+
+        return $object;
+    }
+
+    /** Autowire a concrete class, recursively resolving constructor dependencies. */
+    public function build(string $id, array $parameters = []): object
+    {
+        if (! class_exists($id)) {
+            throw new \RuntimeException("Cannot build [{$id}]: class not found.");
+        }
+
+        $reflector = new ReflectionClass($id);
+
+        if (! $reflector->isInstantiable()) {
+            throw new \RuntimeException("Cannot build [{$id}]: not instantiable.");
         }
 
         $constructor = $reflector->getConstructor();
 
         if ($constructor === null) {
-            return new $class();
+            return new $id();
         }
 
-        return $this->buildFromConstructor($class, $constructor);
+        $args = [];
+        foreach ($constructor->getParameters() as $param) {
+            $name = $param->getName();
+
+            if (array_key_exists($name, $parameters)) {
+                $args[] = $parameters[$name];
+                continue;
+            }
+
+            $args[] = $this->resolveParameter($param, $id);
+        }
+
+        return $reflector->newInstanceArgs($args);
     }
 
-    private function buildFromConstructor(string $class, \ReflectionFunctionAbstract $constructor): mixed
+    private function resolveParameter(ReflectionParameter $param, string $class): mixed
     {
-        try {
-            return $constructor->invokeArgs(
-                $this,
-                array_map(fn ($param) => $this->resolveParameter($param), $constructor->getParameters())
-            );
-        } catch (\ReflectionException $e) {
-            throw new \RuntimeException("Error reflecting constructor for [{$class}]: " . $e->getMessage());
-        }
-    }
-
-    private function resolveParameter(ReflectionParameter $param): mixed
-    {
-        // Skip optional parameters without type or default value
-        if (!$param->isDefaultValueAvailable() && !$param->allowsNull()) {
-            throw new \RuntimeException("Missing dependency for parameter [{$param->getName()}] in " . get_class($this) . "::get()");
-        }
-
         $type = $param->getType();
 
-        // Built-in types (int, string, bool, float, callable, void)
-        if ($type !== null && !($type instanceof ReflectionNamedType)) {
-            return $param->isDefaultValueAvailable() ? $param->getDefaultValue() : null;
-        }
-
-        $typeName = $type instanceof ReflectionNamedType ? $type->getName() : 'mixed';
-
-        // Built-in PHP types (excluding mixed)
-        if ($typeName === 'int' || $typeName === 'float' || $typeName === 'string' || $typeName === 'bool' || $typeName === 'callable') {
-            return $param->isDefaultValueAvailable() ? $param->getDefaultValue() : null;
-        }
-
-        // Object types - resolve through container or use default
-        if ($type instanceof ReflectionNamedType) {
+        if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
+            $typeName = $type->getName();
             try {
-                return $this->make($typeName);
+                return $this->resolve($typeName);
             } catch (\Throwable $e) {
-                // Fall back to default value if not resolvable
                 if ($param->isDefaultValueAvailable()) {
                     return $param->getDefaultValue();
                 }
-                throw $e;
+                if ($type->allowsNull()) {
+                    return null;
+                }
+                throw new \RuntimeException(
+                    "Cannot resolve [{$typeName}] for parameter \${$param->getName()} in [{$class}].",
+                    0,
+                    $e
+                );
             }
         }
 
-        // Nullables - try to make, fall back to null
-        if ($param->allowsNull() || $param->getType()?->allowsNull() === true) {
-            if (class_exists($typeName)) {
-                return $this->make($typeName);
-            }
+        if ($param->isDefaultValueAvailable()) {
+            return $param->getDefaultValue();
+        }
+        if ($type instanceof ReflectionNamedType && $type->allowsNull()) {
             return null;
         }
 
-        // Array - try autowire, or use default
-        if ($type instanceof ReflectionNamedType && stripos(ltrim($typeName, '\\'), 'array') === 0) {
-            $inner = explode(' ', str_replace('\\', '', ltrim($typeName, '[]'))) ?: ['mixed'];
-            $itemType = array_shift($inner);
-
-            try {
-                return $this->make($itemType ?: 'mixed');
-            } catch (\Throwable $e) {
-                if ($param->isDefaultValueAvailable()) {
-                    return $param->getDefaultValue();
-                }
-                throw $e;
-            }
-        }
-
-        // Fallback to default value
-        return $param->isDefaultValueAvailable() ? $param->getDefaultValue() : null;
+        throw new \RuntimeException(
+            "Cannot resolve parameter \${$param->getName()} in [{$class}]: no type and no default."
+        );
     }
 }

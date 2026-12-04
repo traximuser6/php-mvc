@@ -1,16 +1,20 @@
 {
-    "name": "admin/php-mvc",
-    "description": "Custom PHP MVC Framework built from scratch for educational purposes",
+    "name": "admin/mini-mvc",
+    "description": "MiniMVC - teaching-grade custom MVC framework built from scratch in vanilla PHP.",
     "type": "project",
     "license": "MIT",
     "require": {
-        "php": ">=8.2"
+        "php": ">=8.2",
+      "ext-pdo": "*"
     },
     "autoload": {
         "psr-4": {
             "App\\": "app/",
             "Core\\": "core/"
-        }
+        },
+        "files": [
+            "core/Support/helpers.php"
+        ]
     },
     "config": {
         "allow-plugins": {
