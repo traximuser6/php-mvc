@@ -1,106 +1,252 @@
 <?php
 
-namespace app\core;
+declare(strict_types=1);
 
-class Router {
+namespace Core;
 
+use Core\Exceptions\HttpException;
+use InvalidArgumentException;
+
+/**
+ * Request routing - maps URL paths to handlers (closures or controller methods).
+ * Supports method matching, named routes, and dynamic segments like {id}.
+ */
+class Router
+{
+    /**
+     * Registered routes grouped by HTTP method.
+     * Format: [method] => [path => [action, name]]
+     */
     protected array $routes = [];
 
-    public Request $request;
+    /**
+     * Named route definitions for URL generation.
+     */
+    protected array $namedRoutes = [];
 
-    public function __construct(Request $request) {
-        $this->request = $request;
+    public function __construct(protected Request $request) {}
+
+    /**
+     * Register a GET route.
+     */
+    public function get(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('GET', $path, $action, $name);
     }
 
-    public function get(string $path, $callback) {
-        // $_SERVER
-        // http://localhost:8080/users?id=1
-        // C:\projects\php-mvc\core\Router.php:12:
-        // array (size=31)
-        //  'DOCUMENT_ROOT' => string 'C:\projects\php-mvc' (length=19)
-        //  'REMOTE_ADDR' => string '::1' (length=3)
-        //  'REMOTE_PORT' => string '53633' (length=5)
-        //  'SERVER_SOFTWARE' => string 'PHP/8.3.28 (Development Server)' (length=31)
-        //  'SERVER_PROTOCOL' => string 'HTTP/1.1' (length=8)
-        //  'SERVER_NAME' => string 'localhost' (length=9)
-        //  'SERVER_PORT' => string '8080' (length=4)
-        //  'REQUEST_URI' => string '/users?id=1' (length=11)
-        //  'REQUEST_METHOD' => string 'GET' (length=3)
-        //  'SCRIPT_NAME' => string '/index.php' (length=10)
-        //  'SCRIPT_FILENAME' => string 'C:\projects\php-mvc\index.php' (length=29)
-        //  'PATH_INFO' => string '/users' (length=6)
-        //  'PHP_SELF' => string '/index.php/users' (length=16)
-        //  'QUERY_STRING' => string 'id=1' (length=4)
-        //  'HTTP_HOST' => string 'localhost:8080' (length=14)
-        //  'HTTP_CONNECTION' => string 'keep-alive' (length=10)
-        //  'HTTP_SEC_CH_UA' => string '"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"' (length=65)
-        //  'HTTP_SEC_CH_UA_MOBILE' => string '?0' (length=2)
-        //  'HTTP_SEC_CH_UA_PLATFORM' => string '"Windows"' (length=9)
-        //  'HTTP_UPGRADE_INSECURE_REQUESTS' => string '1' (length=1)
-        //  'HTTP_USER_AGENT' => string 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36' (length=111)
-        //  'HTTP_ACCEPT' => string 'text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7' (length=145)
-        //  'HTTP_SEC_FETCH_SITE' => string 'none' (length=4)
-        //  'HTTP_SEC_FETCH_MODE' => string 'navigate' (length=8)
-        //  'HTTP_SEC_FETCH_USER' => string '?1' (length=2)
-        //  'HTTP_SEC_FETCH_DEST' => string 'document' (length=8)
-        //  'HTTP_ACCEPT_ENCODING' => string 'gzip, deflate, br, zstd' (length=23)
-        //  'HTTP_ACCEPT_LANGUAGE' => string 'en-US,en;q=0.9' (length=14)
-        //  'HTTP_COOKIE' => string 'PHPSESSID=q1d75sepirbd992708pn4eh0id; Phpstorm-c886c599=dea52683-8bfb-4715-8a19-d0bc6ae96b88; __next_hmr_refresh_hash__=d589b0433afb89fd1987057552e184b2633457081244afec; _dd_s=' (length=176)
-        //  'REQUEST_TIME_FLOAT' => float 1794413190.457419
-        //  'REQUEST_TIME' => int 1794413190
-
-        $this->routes['get'][$path] = $callback;
+    /**
+     * Register a POST route.
+     */
+    public function post(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('POST', $path, $action, $name);
     }
 
-    public function post($path, $callback) {
-        $this->routes['post'][$path] = $callback;
+    /**
+     * Register a PUT route.
+     */
+    public function put(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('PUT', $path, $action, $name);
     }
 
-    public function resolve() {
-        $path = $this->request->getPath();
-        $method = $this->request->getMethod();
+    /**
+     * Register a PATCH route.
+     */
+    public function patch(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('PATCH', $path, $action, $name);
+    }
 
-        // fail case
-        // ( ! ) Warning: Undefined array key "/" in C:\projects\php-mvc\core\Router.php on line 63
+    /**
+     * Register a DELETE route.
+     */
+    public function delete(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('DELETE', $path, $action, $name);
+    }
 
-        // success case
-        // array (size=3)
-        //  'callback' =>
-        //    object(Closure)[4]
-        //      virtual 'closure' '{closure}'
-        //  'method' => string 'get' (length=3)
-        //  'path' => string '/users' (length=6)
+    /**
+     * Register any HTTP method route (flexible).
+     */
+    public function any(string $path, mixed $action, ?string $name = null): self
+    {
+        return $this->addRoute('*', $path, $action, $name);
+    }
 
-        $callback = $this->routes[$method][$path] ?? false;
+    /**
+     * Add a route with the given method, path and action.
+     */
+    protected function addRoute(string $method, string $path, mixed $action, ?string $name = null): self
+    {
+        // Convert dynamic segments like {id} to regex patterns
+        $pattern = preg_replace_callback('/\{(\w+)\}/', fn (array $matches) => '(?P<' . $matches[1] . '>[^/]*)', $path);
 
-        if ($callback === false) {
-            return 'no callback written against the path ' . $path;
+        // Add wildcard catch-all at the end for unmatched routes (404 handler)
+        if ($method === '*') {
+            $wildcardPath = '/*';
+            $pattern = preg_replace('/^\//', '', $pattern);
+            if (! isset($this->routes['*'][$wildcardPath])) {
+                $this->addRoute('GET', '/*', new HttpException(404, 'Not Found'), null, '404');
+                $this->addRoute('POST', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-post');
+                $this->addRoute('PUT', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-put');
+                $this->addRoute('PATCH', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-patch');
+                $this->addRoute('DELETE', '/*', new HttpException(405, 'Method Not Allowed'), null, '405-method-delete');
+            }
+
+            // Only add wildcard route if path is not already caught (not a simple *)
+            if (! str_ends_with($path, '*')) {
+                $routeKey = $method === '*' ? '/' : $pattern;
+                if (! isset($this->routes[$method][$routeKey])) {
+                    $this->routes[$method][$path] = [
+                        'action' => $action,
+                        'name' => $name,
+                    ];
+                    if ($name !== null) {
+                        $this->namedRoutes[$name] = $path;
+                    }
+                }
+            }
+
+            return $this;
         }
 
-        if (is_string($callback)) {
-            return $this->renderView($callback);
+        // Store route with pattern replacement
+        if (! isset($this->routes[$method][$pattern])) {
+            $this->routes[$method][$pattern] = [
+                'action' => $action,
+                'name' => $name,
+            ];
+            if ($name !== null) {
+                $this->namedRoutes[$name] = str_replace('\\', '/', preg_replace('/\{(\w+)\}/', '{$1}', $path));
+            }
         }
 
-        return call_user_func($callback);
+        return $this;
     }
 
-    public function renderView($view) {
-        $layoutContent = $this->layoutContent();
-        $viewContent = $this->renderOnlyView($view);
+    /**
+     * Resolve the incoming request to a matching route.
+     */
+    public function resolve(): Response
+    {
+        $method = strtoupper($this->request->getMethod());
+        $uri = $this->request->getUriPath();
 
-        return include_once Application::$ROOT_DIR . "/views/$view.php";
+        // Build query string for passthrough if present
+        $queryString = '';
+        if (str_contains($this->request->getContentAsString(), '?')) {
+            [$uri, $queryString] = explode('?', $this->request->getContentAsString(), 2);
+        }
+
+        // Try to find a matching route
+        foreach ($this->routes[$method] ?? [] as $pattern => $route) {
+            if (preg_match($pattern, $uri, $matches)) {
+                // Extract named parameters
+                $params = array_filter($matches, fn ($v) => is_string($v) && ! empty($v), ARRAY_FILTER_USE_VALUE);
+
+                // Execute action
+                return $this->dispatch($route['action'], $params, $queryString);
+            }
+        }
+
+        // Try wildcard route (404 handler)
+        foreach ($this->routes['*'] ?? [] as $path => $route) {
+            if (preg_match('/^\/*$/', $uri)) {
+                return $this->dispatch($route['action'], [], $queryString);
+            }
+        }
+
+        // No route matched - throw 404 exception
+        throw new HttpException(404, 'Not Found');
     }
 
-    protected function layoutContent() {
-        ob_start();
-        include_once Application::$ROOT_DIR . '/views/layouts/main.php';
-        return ob_get_clean();
+    /**
+     * Dispatch the action handler with params.
+     */
+    protected function dispatch(mixed $action, array $params, string $queryString = ''): Response
+    {
+        if ($action instanceof HttpException) {
+            return Response::json(['message' => $action->getMessage()], (int) $action->getCode());
+        }
+
+        // Handle closure actions
+        if ($action instanceof \Closure || is_callable($action)) {
+            return ($action)();
+        }
+
+        // Handle array: [Class::class, 'method'] or [ControllerName, method]
+        if (is_array($action) && count($action) === 2) {
+            [$class, $method] = $action;
+
+            // Try string as controller name first (for simplicity)
+            if (str_contains($class, '::')) {
+                [$class, $method] = explode('::', $class, 2);
+            }
+
+            if (! class_exists($class)) {
+                // Try to find the class by assuming it's in App\Controllers
+                $fullClass = 'App\\Controllers\\' . ucfirst(str_replace('/', '\\', trim($class, '/')));
+                if (! class_exists($fullClass)) {
+                    throw new HttpException(500, "Controller [$class] not found");
+                }
+            }
+
+            /** @var callable $controller */
+            $controller = [new $class(), $method];
+
+            return ($controller)($params);
+        }
+
+        // Try to resolve as controller method via reflection (for #[Route] attribute support)
+        if (is_string($action)) {
+            [$controllerClass, $methodName] = explode('@', $action, 2) ?: [$action, 'index'];
+
+            if (str_contains($controllerClass, '::')) {
+                [$controllerClass, $methodName] = explode('::', $controllerClass, 2);
+            }
+
+            // Try to load controller from App\Controllers namespace
+            if (! class_exists($controllerClass)) {
+                $fullClass = 'App\\Controllers\\' . ucfirst(str_replace('/', '\\', trim($controllerClass, '/')));
+                if (class_exists($fullClass)) {
+                    $controllerClass = $fullClass;
+                }
+            }
+
+            if (! class_exists($controllerClass)) {
+                throw new HttpException(500, "Controller [$controllerClass] not found");
+            }
+
+            /** @var callable|object $controller */
+            $controller = new $controllerClass();
+
+            if (method_exists($controller, $methodName)) {
+                return $controller->{$methodName}($params);
+            }
+
+            // Default to index method
+            if (method_exists($controller, 'index')) {
+                return $controller->index($params);
+            }
+
+            throw new HttpException(404, "Method [$methodName] not found on controller");
+        }
+
+        throw new InvalidArgumentException("Cannot handle route action: " . gettype($action));
     }
 
-    protected function renderOnlyView($view) {
-        ob_start();
-        include_once Application::$ROOT_DIR . "/views/$view.php";
-        return ob_get_clean();
-    }
+    /**
+     * Generate URL for a named route.
+     */
+    public function generateUrl(string $name, array $params = []): string
+    {
+        $pattern = '/^' . str_replace(
+            ['{', '}', '\\'],
+            ['\\{', '\\}', '\\\\\\{'],
+            $this->namedRoutes[$name] ?? ''
+        ) . '$/';
 
+        return preg_replace($pattern, $this->namedRoutes[$name], $uri);
+    }
 }
